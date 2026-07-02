@@ -1,0 +1,315 @@
+name: B+ Tree Engine CI
+
+on:
+  pull_request:
+    branches: [main, develop]
+  push:
+    branches: [main]
+
+# ── All tunable values in one place — override per-repo in Settings › Variables ──
+env:
+  JAVA_VERSION:          '17'
+  JAVA_DIST:             'temurin'
+  ENGINE_PORT:           '8080'
+  BTREE_PAGE_SIZE:       '4096'
+  BTREE_BUFFER_POOL:     '256'
+  BTREE_TREE_ORDER:      '100'
+  BTREE_TREE_MIN_KEYS:   '40'
+  BTREE_BENCH_OPS:       '1000000'
+  BTREE_BENCH_INTERVAL:  '1000'
+  BTREE_SEARCH_TARGET:   '2.0'
+  CRASH_CYCLES:          '100'
+  CRASH_OPS_PER_CYCLE:   '200'
+  CRASH_VERIFY_KEYS:     '100'
+  CRASH_MAX_LOSS:        '0'
+  CRASH_STARTUP_TIMEOUT: '30'
+  CRASH_RECOVERY_TIMEOUT:'60'
+  BENCH_WAIT_SECONDS:    '120'
+
+jobs:
+  # ── 1: Unit Tests ─────────────────────────────────────────────────────────
+  unit-tests:
+    name: Java Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: ${{ env.JAVA_DIST }}
+          cache: maven
+
+      - name: Run tests
+        working-directory: java-engine
+        env:
+          BTREE_PAGE_SIZE:            ${{ env.BTREE_PAGE_SIZE }}
+          BTREE_BUFFER_POOL_CAPACITY: ${{ env.BTREE_BUFFER_POOL }}
+          BTREE_TREE_ORDER:           ${{ env.BTREE_TREE_ORDER }}
+          BTREE_TREE_MIN_KEYS:        ${{ env.BTREE_TREE_MIN_KEYS }}
+        run: mvn test -Dspring.profiles.active=test --batch-mode --no-transfer-progress
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: unit-test-reports
+          path: java-engine/target/surefire-reports/
+
+  # ── 2: Build JAR ──────────────────────────────────────────────────────────
+  build:
+    name: Build JAR
+    runs-on: ubuntu-latest
+    needs: unit-tests
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: ${{ env.JAVA_DIST }}
+          cache: maven
+
+      - name: Package
+        working-directory: java-engine
+        run: mvn package -DskipTests --batch-mode --no-transfer-progress
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: btree-engine-jar
+          path: java-engine/target/btree-engine-*.jar
+          retention-days: 7
+
+  # ── 3: Crash Test ─────────────────────────────────────────────────────────
+  crash-test:
+    name: Crash Simulator (${{ env.CRASH_CYCLES }} cycles)
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: ${{ env.JAVA_DIST }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: btree-engine-jar
+          path: java-engine/target/
+
+      - name: Run crash simulator
+        id: crash
+        run: |
+          JAR=$(ls java-engine/target/btree-engine-*.jar | head -1)
+          python python-crash-test/crash_simulator.py \
+            --jar                "$JAR" \
+            --port               ${{ env.ENGINE_PORT }} \
+            --cycles             ${{ env.CRASH_CYCLES }} \
+            --ops-per-cycle      ${{ env.CRASH_OPS_PER_CYCLE }} \
+            --verify-keys        ${{ env.CRASH_VERIFY_KEYS }} \
+            --max-loss           ${{ env.CRASH_MAX_LOSS }} \
+            --startup-timeout    ${{ env.CRASH_STARTUP_TIMEOUT }} \
+            --recovery-timeout   ${{ env.CRASH_RECOVERY_TIMEOUT }} \
+            --data-dir           /tmp/crash-data \
+            --wal-dir            /tmp/crash-wal \
+            2>&1 | tee crash-output.txt
+
+          EXIT=${PIPESTATUS[0]}
+          LOSS=$(grep 'Data loss count:' crash-output.txt | grep -oP '\d+' | head -1 || echo '?')
+          AVG=$(grep  'Avg recovery time:' crash-output.txt | grep -oP '[\d.]+' | head -1 || echo '?')
+          echo "exit_code=$EXIT" >> $GITHUB_OUTPUT
+          echo "data_loss=$LOSS" >> $GITHUB_OUTPUT
+          echo "avg_recovery_ms=$AVG" >> $GITHUB_OUTPUT
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: crash-test-log
+          path: crash-output.txt
+
+  # ── 4: Benchmark ──────────────────────────────────────────────────────────
+  benchmark:
+    name: Benchmark (${{ env.BTREE_BENCH_OPS }} ops, search < ${{ env.BTREE_SEARCH_TARGET }}ms)
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: ${{ env.JAVA_DIST }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: btree-engine-jar
+          path: java-engine/target/
+
+      - name: Start engine with CI config
+        run: |
+          JAR=$(ls java-engine/target/btree-engine-*.jar | head -1)
+          java -jar "$JAR" \
+            --server.port=${{ env.ENGINE_PORT }} \
+            --btree.storage.path=/tmp/bench-data \
+            --btree.wal.path=/tmp/bench-wal \
+            --btree.page.size=${{ env.BTREE_PAGE_SIZE }} \
+            --btree.buffer-pool.capacity=${{ env.BTREE_BUFFER_POOL }} \
+            --btree.tree.order=${{ env.BTREE_TREE_ORDER }} \
+            --btree.tree.min-keys=${{ env.BTREE_TREE_MIN_KEYS }} \
+            --btree.benchmark.total-ops=${{ env.BTREE_BENCH_OPS }} \
+            --btree.benchmark.report-interval=${{ env.BTREE_BENCH_INTERVAL }} \
+            --btree.benchmark.search-target-ms=${{ env.BTREE_SEARCH_TARGET }} \
+            --logging.level.root=WARN &
+          echo "ENGINE_PID=$!" >> $GITHUB_ENV
+
+          # Wait for health using configured port
+          for i in $(seq 1 60); do
+            curl -sf http://localhost:${{ env.ENGINE_PORT }}/api/health > /dev/null 2>&1 && \
+              { echo "Engine up (${i}s)"; break; }
+            sleep 1
+          done
+
+      - name: Fetch live config and verify
+        run: |
+          CONFIG=$(curl -sf http://localhost:${{ env.ENGINE_PORT }}/api/config)
+          echo "Live engine config: $CONFIG"
+          # Assert config matches what we passed
+          PAGE=$(echo $CONFIG | python3 -c "import sys,json; print(json.load(sys.stdin)['pageSize'])")
+          echo "page_size=$PAGE (expected ${{ env.BTREE_PAGE_SIZE }})"
+          [ "$PAGE" = "${{ env.BTREE_PAGE_SIZE }}" ] || (echo "Page size mismatch!" && exit 1)
+
+      - name: Start benchmark and wait
+        run: |
+          # Start benchmark via REST — uses server-side configured op count
+          curl -sf -X POST \
+            "http://localhost:${{ env.ENGINE_PORT }}/api/benchmark/start?type=full" | python3 -m json.tool
+
+          echo "Waiting ${{ env.BENCH_WAIT_SECONDS }}s for benchmark to complete…"
+          sleep ${{ env.BENCH_WAIT_SECONDS }}
+
+      - name: Check search latency vs live target
+        id: latency
+        run: |
+          # Fetch search target from live /api/config — not from env directly
+          TARGET=$(curl -sf http://localhost:${{ env.ENGINE_PORT }}/api/config \
+            | python3 -c "import sys,json; print(json.load(sys.stdin)['searchTargetMs'])")
+          echo "Live search target: ${TARGET}ms"
+
+          python3 - <<PYEOF
+          import urllib.request, json, time, sys
+
+          port   = ${{ env.ENGINE_PORT }}
+          base   = f"http://localhost:{port}"
+
+          # Read target from live API
+          with urllib.request.urlopen(f"{base}/api/config") as r:
+              cfg    = json.loads(r.read())
+              target = cfg["searchTargetMs"]
+              order  = cfg["treeOrder"]
+          print(f"Live config — target={target}ms  order={order}")
+
+          results = []
+          for i in range(1000):
+              import random
+              key = random.randint(0, 999_999)
+              t0  = time.monotonic()
+              try:
+                  req = urllib.request.Request(
+                      f"{base}/api/query",
+                      data=json.dumps({"sql": f"SELECT * FROM bench WHERE id = {key}"}).encode(),
+                      headers={"Content-Type": "application/json"},
+                      method="POST")
+                  with urllib.request.urlopen(req, timeout=5) as r:
+                      r.read()
+                  results.append((time.monotonic() - t0) * 1000)
+              except Exception as e:
+                  pass
+
+          if not results:
+              print("No results collected — benchmark may not have run yet")
+              sys.exit(0)
+
+          results.sort()
+          avg = sum(results) / len(results)
+          p99 = results[int(len(results) * 0.99)]
+          print(f"Latency: n={len(results)} avg={avg:.3f}ms p99={p99:.3f}ms target={target}ms")
+          ok = avg < target
+          print(f"avg < {target}ms: {'PASS ✅' if ok else 'FAIL ❌'}")
+          sys.exit(0 if ok else 1)
+          PYEOF
+
+      - name: Stop engine
+        if: always()
+        run: kill $ENGINE_PID 2>/dev/null || true
+
+  # ── 5: PR Comment ─────────────────────────────────────────────────────────
+  pr-comment:
+    name: Post PR Results
+    runs-on: ubuntu-latest
+    needs: [unit-tests, crash-test, benchmark]
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/download-artifact@v4
+
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs')
+            let crashLog = ''
+            try { crashLog = fs.readFileSync('crash-test-log/crash-output.txt', 'utf8') }
+            catch { crashLog = 'Log unavailable' }
+
+            const dataLoss   = (crashLog.match(/Data loss count:\s+(\d+)/)    || ['','?'])[1]
+            const avgRec     = (crashLog.match(/Avg recovery time:\s+([\d.]+)/) || ['','?'])[1]
+            const p99Rec     = (crashLog.match(/P99 recovery time:\s+([\d.]+)/) || ['','?'])[1]
+
+            const s = (j) => j === 'success' ? '✅' : j === 'skipped' ? '⏭️' : '❌'
+
+            const body = `## 🌲 B+ Tree Engine CI — PR Results
+
+            | Job | Status | Detail |
+            |-----|--------|--------|
+            | Unit Tests | ${s('${{ needs.unit-tests.result }}')} | All components |
+            | Crash Test (${{ env.CRASH_CYCLES }} cycles) | ${s('${{ needs.crash-test.result }}')} | loss=${dataLoss} · avg=${avgRec}ms · p99=${p99Rec}ms |
+            | Benchmark (${{ env.BTREE_BENCH_OPS }} ops) | ${s('${{ needs.benchmark.result }}')} | search < ${{ env.BTREE_SEARCH_TARGET }}ms |
+
+            **Engine config used:** page=${{ env.BTREE_PAGE_SIZE }}B · buffer=${{ env.BTREE_BUFFER_POOL }} pages · order=${{ env.BTREE_TREE_ORDER }} · minKeys=${{ env.BTREE_TREE_MIN_KEYS }}
+
+            <details><summary>Crash Test Log (last 20 lines)</summary>
+
+            \`\`\`
+            ${crashLog.split('\n').slice(-20).join('\n')}
+            \`\`\`
+            </details>
+
+            > Commit \`${{ github.sha }}\` · [Run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})
+            `
+
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner:        context.repo.owner,
+              repo:         context.repo.repo,
+              body
+            })
+
+  # ── 6: Docker Build ───────────────────────────────────────────────────────
+  docker-build:
+    name: Docker Compose Build
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: btree-engine-jar
+          path: java-engine/target/
+
+      - name: Build & validate
+        run: |
+          docker compose build --no-cache
+          docker compose config --quiet

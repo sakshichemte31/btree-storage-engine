@@ -1,0 +1,47 @@
+# Java
+target/
+*.class
+*.jar
+*.war
+.mvn/
+!.mvn/wrapper/maven-wrapper.jar
+
+# Data files (engine runtime output)
+data/
+wal/
+test-data/
+test-wal/
+crash-data/
+crash-wal/
+*.db
+*.log
+freelist.bin
+
+# Node / React
+node_modules/
+dist/
+.vite/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# IDE
+.idea/
+*.iml
+.vscode/
+*.suo
+*.user
+
+# Docker
+.docker/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Env secrets (keep .env.example, ignore actual .env)
+.env
+!.env.example

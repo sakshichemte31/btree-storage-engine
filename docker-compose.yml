@@ -1,0 +1,68 @@
+services:
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: btree-postgres
+    environment:
+      POSTGRES_DB: btreedb
+      POSTGRES_USER: btree
+      POSTGRES_PASSWORD: btree123
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U btree -d btreedb"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  btree-engine:
+    build:
+      context: ./java-engine
+      dockerfile: Dockerfile
+    container_name: btree-engine
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SERVER_PORT: 8080
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/btreedb
+      SPRING_DATASOURCE_USERNAME: btree
+      SPRING_DATASOURCE_PASSWORD: btree123
+      BTREE_STORAGE_PATH: /data/btree
+      BTREE_WAL_PATH: /data/wal
+      BTREE_PAGE_SIZE: 4096
+      BTREE_BUFFER_POOL_CAPACITY: 256
+      BTREE_TREE_ORDER: 100
+      BTREE_TREE_MIN_KEYS: 40
+      BTREE_BENCH_TOTAL_OPS: 50000
+      BTREE_BENCH_REPORT_INTERVAL: 200
+      BTREE_BENCH_SEARCH_TARGET_MS: 2.0
+    ports:
+      - "8090:8080"
+    volumes:
+      - btree-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/api/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    restart: unless-stopped
+
+  react-dashboard:
+    build:
+      context: ./react-dashboard
+      dockerfile: Dockerfile
+    container_name: btree-dashboard
+    depends_on:
+      btree-engine:
+        condition: service_healthy
+    ports:
+      - "3000:80"
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  btree-data:

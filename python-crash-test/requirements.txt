@@ -1,0 +1,2 @@
+# crash_simulator.py uses only stdlib — no pip installs needed
+# urllib, json, subprocess, signal, time, random, os, sys, argparse, dataclasses
